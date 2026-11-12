@@ -210,11 +210,18 @@ Unleased retained blocks remain charged so selecting one request cannot let a la
 request plan against capacity that the first request's adoption has protected.
 
 The implementation applies only to newly admitted requests and does not splice
-a prefix into resident continuation turns. It still rejects target
-sliding-window KV rings and auxiliary caches that mirror every target block when
-`prefix_caching` is explicitly set to `true`. Existing configurations that omit
-the setting keep loading with caching disabled for those layouts, and builders
-emit an explicit `false` opt-out. A fixed-size Engine-hosted auxiliary pool
+a prefix into resident continuation turns. For target sliding-window paged models,
+explicit `prefix_caching: true` retains every layer in full-sequence paged storage
+instead of a mutable ring. Both block-table inputs use the same physical block IDs;
+the model's sliding attention mask is unchanged. This costs more KV memory per
+retained token but allows reuse at every complete block, including prefixes older
+than a ring could retain. Omitting the setting or setting it to `false` preserves
+ring storage with prefix caching disabled. Builders emit an explicit `false`
+opt-out for these models.
+
+Auxiliary caches that mirror every target block are still rejected when caching
+is explicitly enabled, and default to caching disabled when the setting is omitted.
+A fixed-size Engine-hosted auxiliary pool
 can coexist with target prefix caching. For a windowed DFlash 2 drafter, an
 optional ring checkpoint can be attached to the exact indexed target boundary
 after its fixed-state checkpoint and the complete drafter proposal succeed.
@@ -1802,7 +1809,13 @@ The resulting per-block cost feeds `ComputePagedBlockCapacityFromBytes()`, which
 
 Scale caches follow their layer's mapping. A windowed layer's scale tensor is allocated with `num_window_blocks` leading entries and a full-attention layer's with `num_blocks`, matching that layer's key and value tensors, and each is indexed by the block table that layer already uses — the windowed block table for ring layers, the primary block table for the rest.
 
-The two budgets stay separate in the same way. `PagedKeyValueCacheBytesPerBlock()` skips windowed layers entirely, and the windowed reservation is computed as `num_window_blocks * BytesPerBlock(layer)` per windowed layer, which includes that layer's scale bytes. Windowed storage is taken off the top before the full-attention block count is derived, so a quantized windowed layer shrinks the ring's budget rather than the full-attention pool's per-block cost.
+In ring mode, the two budgets stay separate in the same way. `PagedKeyValueCacheBytesPerBlock()` skips ring-backed windowed layers, and the windowed reservation is computed as `num_window_blocks * BytesPerBlock(layer)` per windowed layer, which includes that layer's scale bytes. Windowed storage is taken off the top before the full-attention block count is derived, so a quantized windowed layer shrinks the ring's budget rather than the full-attention pool's per-block cost.
+
+With explicit `prefix_caching: true`, there is no separate ring allocation:
+windowed payloads and scales use full paged storage and are included in
+`PagedKeyValueCacheBytesPerBlock()`. Automatic memory sizing therefore yields
+fewer blocks for the same byte budget. An explicit `num_blocks` still specifies
+the number of target blocks, so keeping that count increases allocated bytes.
 
 ## Sliding-window paged layers
 
@@ -1813,6 +1826,8 @@ cache through the full context. This path is enabled only when all of the follow
 - `model.decoder.inputs.block_table_windowed` is configured and is an input of the exported model.
 - `search.chunk_size` is configured to a value greater than zero.
 - At least one decoder layer keeps the full sequence.
+- `engine.dynamic_batching.prefix_caching` is omitted or `false`. Explicit `true`
+  uses full paged storage for all layers to make retained prefix blocks immutable.
 
 Models without the windowed block-table input continue to use the normal full-sequence paged cache
 for every layer. The layer indices must be within the decoder layer range and the window size must be
@@ -2320,6 +2335,62 @@ releases the retained state on its owner thread and the closed Request becomes a
 tombstone.
 
 Changes to shared types such as `Request`, `ScheduledRequests`, `ModelExecutor`, or `SimpleDecoder` should be checked against both paths. This document should be updated only where behavior is shared or where the dynamic path changes.
+
+### Static single-slot backend that selects its own tokens
+
+The `qwen38_flash_graph` model type (Qwen3.8-Flash CUDA-graph decode with a built-in MTP(1) loop) runs on the static path
+through a `ModelExecutor` that chooses its own tokens, instead of attaching decoder state with logits. It is a single-slot
+backend: fixed in-place KV, a recurrent-state bank ring and a device-side draft -> verify -> commit loop that cannot be
+paged, batched or cropped to an arbitrary token. `CreateEngineBackend` (`src/engine/backend_factory.h`) and
+`CreateQwen38GraphDependencies` (`src/engine/qwen38_graph_executor.h`) assemble it:
+
+- `FixedSlotCacheManager` (`Qwen38GraphCacheManager`, `src/engine/fixed_slot_scheduler.h`) holds one row. `FixedSlotScheduler`
+  queues further Requests and recycles the slot when the resident turn is complete. `RewindToStartOfTurn` releases the slot; a
+  continued turn (`BeginTurn` on the resident Request) and the replay after a rewind re-ingest the whole retained history
+  (through the same chunked prefill as a new prompt), because the look-ahead cycle and the bank ring cannot be rolled back.
+  There is no prefix cache.
+- `Qwen38GraphExecutor::SelectsOwnTokens()` is true. One Engine step is one prompt chunk (the size the device asks for,
+  `Qwen38DecodeDevice::PrefillChunkTokens()`: `model.qwen38_graph.prefill.chunk` when set, otherwise 8192 tokens with the
+  dense prefill (`prefill.enabled`) and 2048 per step through the decode graphs, see `EffectiveQwen38PrefillChunkTokens`;
+  the decode-graph path needs an even chunk; a step that only advances the prompt delivers no event, so `CancelRequest`
+  stays responsive; the dense prefill state continues across the chunks and is handed over to the decode state in the step that
+  ingests the last one) or one whole cycle (with `fold.enabled`: one CUDA-graph launch). The executor tells the device the
+  prompt length of the turn (`Qwen38DecodeDevice::ExpectPrefillTokens`, after `Reset()` and before the first chunk); the
+  device hands it to the ORT QMoE kernels with every chunk of that turn and drops it at `Reset()`/`BeginDecode()`. The
+  executor itself stores the expected length on the device instance rather than writing environment variables directly; the
+  production device then publishes `ORT_QMOE_PREFILL_TOTAL_TOKENS` through `Qwen38OrtEnvScope` around each ORT `Run` under a
+  process-wide mutex (isolating participating Qwen runs from each other, though unrelated concurrent ORT sessions in the same
+  process can still observe the process environment; see `src/models/qwen38_ort_env.h`). The
+  executor declares its step plan via `ScheduledRequests::BeginBackendStep` and stages owned `BackendRowResult` records
+  (`PrefillProgress` and/or `SelectedTokenBlock`) via `ScheduledRequests::StageBackendRow`; `GenerateNextTokens` validates the
+  batch before mutating any Request, commits candidates through `Request::CommitExternalTokens` (observing stop strings, EOS,
+  turn limit, and context limit in order), and records `TokenCommitAck` counts (consumed, appended, and staged for events)
+  settled through `TokenProducingSession` before events are published. Stop strings are therefore accepted on this static path;
+  every other static executor still rejects them.
+- The next cycle is enqueued before a step returns, so the GPU runs it while the Engine delivers the previous tokens. A stop
+  string can only be known after delivery, so one cycle may be wasted; the next request, a rewind and Engine teardown wait for
+  it with `Qwen38DecodeDevice::Drain()`. The record of such a cycle is never consumed, so its status is read from the device
+  instead: `CheckDecodeStatus()` right after `Drain()` reports the error bits accumulated by every cycle since the last
+  `Reset()`, also when a record was left unconsumed. The executor always runs `Drain()` and then `CheckDecodeStatus()` before
+  `Reset()` (which clears the bits): a cancellation or stop-string match that leaves a cycle behind therefore still fails the
+  next request or the rewind when that cycle went wrong. At Engine teardown the executor drains the device and reads its status
+  too, but nobody is left to report an error to, so a failure poisons the device context instead (the next Engine over the
+  model fails). A fatal execution failure poisons the mutable device context across Engine leases until the model is reloaded.
+- `ModelExecutor::ValidateTurn` and `BackendCapabilities` reject, before any Request mutation, what the device loop cannot do:
+  sampling, repetition penalty, no-repeat n-grams, `min_generated_tokens`, seeds and guidance. `MaxDraftTokensPerStep()` is
+  zero (the caller cannot attach drafts). `GetCapabilities()` reports one row and `max_request_length` = KV capacity - 4,
+  clamped to `model.context_length` when that is configured, so it is the smaller of the two.
+- `GetSpeculativeStats()` includes the executor's counters (`ModelExecutor::AddSpeculativeStats`): one round per cycle, one
+  or more proposed drafts per round (the fold verifies 1..3), accepted drafts, bonus and correction tokens, the
+  acceptance-length histogram. The counters describe what the Engine consumed, as `Engine::RecordSpeculativeCommit` does for
+  sampled MTP: a turn that ends inside a cycle (turn or session limit, stop string, EOS) only accepts the drafts it delivered,
+  `draft_tokens_evaluated` counts the draft positions examined up to the terminal token (every accepted draft consumed, an EOS
+  draft included, plus the rejected position only when the turn got as far as the correction token), so `acceptance_rate` is not
+  diluted by drafts after the end of the turn. Rounds are classified like `Engine::RecordSpeculativeCommit` does, by the number
+  of accepted drafts that were delivered: none is a zero-accept round, all of the proposed ones a full-accept round and anything
+  in between a partial-accept round (`partial_accept_rounds`, counted whether or not a correction token was delivered).
+- The model's device state is leased to one Engine at a time (`Qwen38GraphModel::AcquireDevice`); a second Engine over the same
+  model fails with a clear error until the first one is destroyed. The model has no Generator API support.
 
 ## Experimental low-level public API shape
 
