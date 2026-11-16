@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import copy
 import errno
 import hashlib
 import importlib.util
@@ -26,7 +27,11 @@ BUILDER_TEST_DIR = Path(__file__).resolve().parent / "builder"
 if str(BUILDER_TEST_DIR) not in sys.path:
     sys.path.insert(0, str(BUILDER_TEST_DIR))
 
-from _qwen38_tools_test_utils import prefill_chunk_problem, unknown_qwen38_graph_keys  # noqa: E402
+from _qwen38_tools_test_utils import (  # noqa: E402
+    prefill_chunk_problem,
+    runtime_profiles_problem,
+    unknown_qwen38_graph_keys,
+)
 
 
 @pytest.fixture
@@ -119,19 +124,46 @@ def test_gguf_runtime_profiles_and_block_counts(package_builder, weight_bytes, e
 
     cfg = package_builder.default_base_genai_config()
     package_builder.configure_gguf_genai_config(cfg, total_weight_bytes=weight_bytes)
+    assert runtime_profiles_problem(cfg["runtime_profiles"]) is None
     profiles = {p["id"]: p for p in cfg["runtime_profiles"]}
-    assert list(profiles) == ["gpu-32k", "gpu-64k", "gpu-128k", "gpu-256k"]
+    assert list(profiles) == [
+        "gpu-32k",
+        "gpu-64k",
+        "gpu-128k",
+        "gpu-256k",
+        "integrated-gpu-32k",
+        "integrated-gpu-64k",
+        "integrated-gpu-128k",
+        "integrated-gpu-256k",
+    ]
     assert profiles["gpu-32k"]["overlay"]["engine"]["dynamic_batching"]["num_blocks"] == 142
     assert profiles["gpu-32k"]["overlay"]["search"]["chunk_size"] == 4096
     assert profiles["gpu-64k"]["overlay"]["engine"]["dynamic_batching"]["num_blocks"] == 270
     assert profiles["gpu-128k"]["overlay"]["engine"]["dynamic_batching"]["num_blocks"] == 525
     assert profiles["gpu-256k"]["overlay"]["engine"]["dynamic_batching"]["num_blocks"] == 1037
+    assert profiles["integrated-gpu-32k"]["eligibility"]["is_integrated"] is True
+    assert profiles["integrated-gpu-256k"]["eligibility"]["is_integrated"] is True
+    assert profiles["integrated-gpu-256k"]["overlay"]["engine"]["dynamic_batching"]["num_blocks"] == 1037
+    assert (
+        profiles["integrated-gpu-32k"]["eligibility"]["minimum_free_device_memory_bytes"],
+        profiles["integrated-gpu-64k"]["eligibility"]["minimum_free_device_memory_bytes"],
+        profiles["integrated-gpu-128k"]["eligibility"]["minimum_free_device_memory_bytes"],
+        profiles["integrated-gpu-256k"]["eligibility"]["minimum_free_device_memory_bytes"],
+    ) == expected_mins
     assert (
         profiles["gpu-32k"]["eligibility"]["minimum_total_device_memory_bytes"],
         profiles["gpu-64k"]["eligibility"]["minimum_total_device_memory_bytes"],
         profiles["gpu-128k"]["eligibility"]["minimum_total_device_memory_bytes"],
         profiles["gpu-256k"]["eligibility"]["minimum_total_device_memory_bytes"],
     ) == expected_mins
+    for tier in ("32k", "64k", "128k", "256k"):
+        assert profiles[f"integrated-gpu-{tier}"]["overlay"] == profiles[f"gpu-{tier}"]["overlay"]
+    # The engine refuses the whole config when a profile lacks minimum_total_device_memory_bytes.
+    unbounded = copy.deepcopy(cfg["runtime_profiles"])
+    del unbounded[-1]["eligibility"]["minimum_total_device_memory_bytes"]
+    assert runtime_profiles_problem(unbounded) == (
+        "runtime profile 'integrated-gpu-256k' is missing minimum_total_device_memory_bytes"
+    )
     assert cfg["model"]["qwen38_graph"]["plane_library"] == ""
     assert "ep.cuda.qmoe_int_dequant_max_scratch_bytes" not in cfg["model"]["decoder"]["session_options"]
     assert cfg["model"]["bot_token_id"] == 248058
@@ -235,7 +267,13 @@ def _write_gguf_file(
     extra_kvs: list[tuple[str, int, object]] | None = None,
     alignment: int = 32,
     truncate_payload_to: int | None = None,
+    leading_pad: int = 0,
 ) -> int:
+    """Write a GGUF file and return its data section offset.
+
+    `leading_pad` zero bytes (a multiple of `alignment`) precede the first tensor, so it starts at a nonzero relative offset.
+    """
+    assert leading_pad % alignment == 0
     kvs: list[tuple[str, int, object]] = [("general.alignment", 4, alignment)]
     if extra_kvs:
         kvs.extend(extra_kvs)
@@ -243,8 +281,8 @@ def _write_gguf_file(
     for k, vt, v in kvs:
         parts.append(_pack_gguf_kv(k, vt, v))
 
-    rel_off = 0
-    payloads: list[bytes] = []
+    rel_off = leading_pad
+    payloads: list[bytes] = [b"\x00" * leading_pad]
     for name, dims, ggml_type, raw in tensors:
         nb = name.encode("utf-8")
         parts.append(struct.pack("<Q", len(nb)) + nb)
@@ -1291,13 +1329,25 @@ def _assert_valid_exported_package(out_dir: Path, *, expected_ple_format: str = 
     assert prefill_chunk_problem(qwen_sec) is None
     assert qwen_sec["plane_library"] == ""
     profiles = cfg["runtime_profiles"]
-    assert [p["id"] for p in profiles] == ["gpu-32k", "gpu-64k", "gpu-128k", "gpu-256k"]
+    assert runtime_profiles_problem(profiles) is None
+    assert [p["id"] for p in profiles] == [
+        "gpu-32k",
+        "gpu-64k",
+        "gpu-128k",
+        "gpu-256k",
+        "integrated-gpu-32k",
+        "integrated-gpu-64k",
+        "integrated-gpu-128k",
+        "integrated-gpu-256k",
+    ]
     assert profiles[0]["overlay"]["search"]["chunk_size"] == 4096
-    for prev_p, next_p in pairwise(profiles):
-        assert (
-            prev_p["eligibility"]["maximum_total_device_memory_bytes"] + 1
-            == next_p["eligibility"]["minimum_total_device_memory_bytes"]
-        )
+    for tiers, memory_kind, integrated in ((profiles[:4], "total", False), (profiles[4:], "free", True)):
+        assert all(p["eligibility"]["is_integrated"] is integrated for p in tiers)
+        for prev_p, next_p in pairwise(tiers):
+            assert (
+                prev_p["eligibility"][f"maximum_{memory_kind}_device_memory_bytes"] + 1
+                == next_p["eligibility"][f"minimum_{memory_kind}_device_memory_bytes"]
+            )
     return models
 
 
@@ -1442,6 +1492,68 @@ def test_parse_gguf_header_supports_metadata_exceeding_16_mib(package_builder, t
     assert tensors[0]["name"] == "token_embd.weight"
     assert tensors[0]["data_offset"] == expected_doff
     assert tensors[0]["n_bytes"] == len(payload)
+
+
+def _ple_shard_lines(ple_table_path: Path) -> list[tuple[str, int, int]]:
+    shards = []
+    for line in ple_table_path.read_text().splitlines():
+        if line.startswith("shard "):
+            _, name, off, rows = line.split()
+            shards.append((name, int(off), int(rows)))
+    return shards
+
+
+@pytest.mark.parametrize(
+    ("engram_kind", "ggml_type", "row_bytes", "fill"),
+    [("iq4_nl", 20, 5 * 18, b"\x33"), ("q8_0", 8, 5 * 34, b"\x44")],
+)
+def test_ple_shards_start_at_engram_tensor_offset_not_data_section_start(
+    package_builder, precision_options_mod, tmp_path, engram_kind, ggml_type, row_bytes, fill
+):
+    """Regression test: a valid engram tensor may start past the GGUF data section start; PLE shards must follow it."""
+    fx = _make_synthetic_48_layer_fixture(tmp_path / "fx", package_builder)
+    total_rows = 64
+    payload = fill * (total_rows * row_bytes)
+    leading_pad = 96
+    engram = tmp_path / "engram_nonzero_rel_offset.gguf"
+    data_section = _write_gguf_file(
+        engram,
+        [("per_layer_token_embd.weight", [160, total_rows], ggml_type, payload)],
+        leading_pad=leading_pad,
+    )
+    tensor_start = data_section + leading_pad
+    ple_spec = package_builder.read_ple_table_spec(fx["base_pkg"] / "ple_table.txt")
+
+    dst_name, ple_format, ple_row_bytes, tensor_offset = package_builder.validate_engram_gguf(engram, ple_spec)
+    assert (ple_format, ple_row_bytes) == (engram_kind, row_bytes)
+    assert tensor_offset == tensor_start != data_section
+
+    def check_shards(ple_table_path: Path, engram_path: Path) -> None:
+        shards = _ple_shard_lines(ple_table_path)
+        assert shards and sum(rows for _, _, rows in shards) == total_rows
+        assert shards[0][1] == tensor_start
+        raw = engram_path.read_bytes()
+        row = 0
+        for shard_name, shard_off, shard_rows in shards:
+            assert shard_name == dst_name
+            assert shard_off == tensor_start + row * row_bytes
+            expected_rows = payload[row * row_bytes : (row + shard_rows) * row_bytes]
+            assert raw[shard_off : shard_off + shard_rows * row_bytes] == expected_rows
+            row += shard_rows
+
+    out_dir = tmp_path / "built"
+    package_builder.build_gguf_package("nonzero_rel_offset", fx["variant_dir"], engram, fx["base_pkg"], out_dir)
+    check_shards(out_dir / "ple_table.txt", out_dir / dst_name)
+
+    for validate_engram in (True, False):
+        table_dir = tmp_path / f"table_validate_{validate_engram}"
+        table_dir.mkdir()
+        (table_dir / "ple_table.txt").write_bytes((fx["base_pkg"] / "ple_table.txt").read_bytes())
+        written_name = precision_options_mod.write_gguf_ple_table(
+            table_dir, engram_kind, engram, validate_engram=validate_engram
+        )
+        assert written_name == dst_name
+        check_shards(table_dir / "ple_table.txt", table_dir / written_name)
 
 
 def test_truncated_or_wrong_shape_gguf_rejected_before_replacing_output(package_builder, tmp_path):
